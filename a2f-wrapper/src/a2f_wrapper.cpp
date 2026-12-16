@@ -8,6 +8,7 @@
 #include "audio2emotion/audio2emotion.h"
 #include "audio2x/cuda_utils.h"
 
+#include <algorithm>
 #include <mutex>
 #include <atomic>
 #include <map>
@@ -41,8 +42,8 @@
 //
 
 static thread_local std::string g_lastErrorMessage;
-// 1.0.1: adds a2f_set_gpu_blendshape_solver and a2f_set_cuda_graphs (ondevice). 1.1.0 is taken by the server nb_tracks patch.
-static const char* A2F_VERSION = "1.0.1";
+// 1.0.2: adds a2f_session_set_callback_v2 delivering post-processed 10D A2E emotions alongside blendshape frames.
+static const char* A2F_VERSION = "1.0.2";
 
 // Solver choice for contexts created next (a2f_set_gpu_blendshape_solver). CPU by default.
 static std::atomic<bool> g_useGpuBlendshapeSolver{false};
@@ -92,7 +93,6 @@ struct A2FContext {
     // A2E (Audio2Emotion) components
     UniquePtr<nva2e::IClassifierModel::IEmotionModelInfo> a2eModelInfo;
     UniquePtr<nva2e::IEmotionExecutor> emotionExecutor;
-    UniquePtr<nva2e::IEmotionBinder> emotionBinder;
     bool a2eEnabled = false;
     std::string a2eModelPath;
 
@@ -109,6 +109,7 @@ struct A2FContext {
     // Blendshape solve on the GPU (a2f_set_gpu_blendshape_solver). Results are copied back to deviceWeightsHost.
     bool useGpuSolver = false;
     std::vector<float> deviceWeightsHost;
+    std::vector<float> emotionHostScratch;
 
     // Thread safety
     std::mutex mutex;
@@ -124,6 +125,11 @@ struct A2FContext {
     bool initialized = false;
 };
 
+struct A2FEmotionSample {
+    std::int64_t timestamp = 0;
+    std::vector<float> values;
+};
+
 struct A2FSession {
     A2FContext* context = nullptr;
     std::size_t trackIndex = 0;
@@ -131,9 +137,16 @@ struct A2FSession {
     // Callback state
     A2FFrameCallback callback = nullptr;
     void* userData = nullptr;
+    A2FFrameCallbackV2 callbackV2 = nullptr;
+    void* userDataV2 = nullptr;
 
     // Frame buffer for results
     std::vector<float> frameWeights;
+    std::vector<float> frameEmotions;
+
+    // Post-processed A2E emotion samples captured per emotion execution (timestamp in 16kHz audio samples)
+    std::mutex emotionTimelineMutex;
+    std::vector<A2FEmotionSample> emotionTimeline;
 
     // Skin parameters (cached for apply during execute)
     nva2f::AnimatorSkinParams skinParams{};
@@ -163,23 +176,128 @@ struct A2FSession {
 // SDK callback adapter
 //
 
+static bool SdkEmotionResultsCallback(
+    void* userdata,
+    const nva2e::IEmotionExecutor::Results& results
+) {
+    auto* context = static_cast<A2FContext*>(userdata);
+    if (!context || !context->bundle) {
+        return false;
+    }
+
+    auto& emotionAccumulator = context->bundle->GetEmotionAccumulator(results.trackIndex);
+    const auto accErr = emotionAccumulator.Accumulate(
+        results.timeStampCurrentFrame, results.emotions, results.cudaStream
+    );
+    if (accErr) {
+        SetLastError(accErr);
+        return false;
+    }
+
+    auto* session = context->activeSession;
+    bool bWantsEmotions = false;
+    if (session) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        bWantsEmotions = (session->callbackV2 != nullptr);
+    }
+    if (bWantsEmotions) {
+        const std::size_t emoCount = results.emotions.Size();
+        if (emoCount > 0) {
+            context->emotionHostScratch.resize(emoCount);
+            const auto copyErr = nva2x::CopyDeviceToHost(
+                nva2x::HostTensorFloatView{context->emotionHostScratch.data(), emoCount},
+                results.emotions,
+                results.cudaStream
+            );
+            if (!copyErr && cudaStreamSynchronize(results.cudaStream) == cudaSuccess) {
+                A2FEmotionSample sample;
+                sample.timestamp = results.timeStampCurrentFrame;
+                sample.values = context->emotionHostScratch;
+                for (float& v : sample.values) {
+                    if (std::isnan(v) || std::isinf(v)) {
+                        v = 0.0f;
+                    }
+                }
+                std::lock_guard<std::mutex> lock(session->emotionTimelineMutex);
+                if (!session->emotionTimeline.empty() && session->emotionTimeline.back().timestamp == sample.timestamp) {
+                    session->emotionTimeline.back().values = std::move(sample.values);
+                } else {
+                    session->emotionTimeline.push_back(std::move(sample));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void SampleEmotionTimeline(A2FSession* session, std::int64_t timestamp, std::vector<float>& outEmotions) {
+    outEmotions.clear();
+    std::lock_guard<std::mutex> lock(session->emotionTimelineMutex);
+    const auto& tl = session->emotionTimeline;
+    if (tl.empty()) {
+        return;
+    }
+    if (timestamp <= tl.front().timestamp) {
+        outEmotions = tl.front().values;
+        return;
+    }
+    if (timestamp >= tl.back().timestamp) {
+        outEmotions = tl.back().values;
+        return;
+    }
+    auto it = std::lower_bound(tl.begin(), tl.end(), timestamp,
+        [](const A2FEmotionSample& s, std::int64_t ts) { return s.timestamp < ts; });
+    if (it == tl.begin() || it->timestamp == timestamp) {
+        outEmotions = it->values;
+        return;
+    }
+    const auto& next = *it;
+    const auto& prev = *(it - 1);
+    if (prev.values.size() != next.values.size() || next.timestamp <= prev.timestamp) {
+        outEmotions = next.values;
+        return;
+    }
+    const double alpha = static_cast<double>(timestamp - prev.timestamp) /
+                         static_cast<double>(next.timestamp - prev.timestamp);
+    const float fAlpha = static_cast<float>(alpha < 0.0 ? 0.0 : (alpha > 1.0 ? 1.0 : alpha));
+    outEmotions.resize(next.values.size());
+    for (std::size_t i = 0; i < next.values.size(); ++i) {
+        outEmotions[i] = prev.values[i] + (next.values[i] - prev.values[i]) * fAlpha;
+    }
+}
+
 static void DeliverFrame(A2FContext* context, std::int64_t timeStampCurrentFrame, const float* srcData, std::size_t weightCount) {
     auto* session = context->activeSession;
+    if (!session) {
+        return;
+    }
 
-    // Build frame structure
-    A2FBlendshapeFrame frame;
-    frame.time_code = static_cast<double>(timeStampCurrentFrame) / 16000.0;
-    frame.weight_count = weightCount;
+    A2FFrameCallback cbV1 = nullptr;
+    void* udV1 = nullptr;
+    A2FFrameCallbackV2 cbV2 = nullptr;
+    void* udV2 = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        cbV1 = session->callback;
+        udV1 = session->userData;
+        cbV2 = session->callbackV2;
+        udV2 = session->userDataV2;
+    }
+    if (!cbV1 && !cbV2) {
+        return;
+    }
+
+    const double timeCode = static_cast<double>(timeStampCurrentFrame) / 16000.0;
 
     // Copy weights to session buffer (so callback receives stable pointer)
-    session->frameWeights.resize(frame.weight_count);
-    std::copy(srcData, srcData + frame.weight_count, session->frameWeights.begin());
+    session->frameWeights.resize(weightCount);
+    std::copy(srcData, srcData + weightCount, session->frameWeights.begin());
 
     // NaN/Inf safeguard: replace with 0.0 and log once
     {
         static std::atomic<int> nanWarnCount{0};
         bool hasNan = false;
-        for (size_t i = 0; i < frame.weight_count; ++i) {
+        for (size_t i = 0; i < weightCount; ++i) {
             if (std::isnan(session->frameWeights[i]) || std::isinf(session->frameWeights[i])) {
                 session->frameWeights[i] = 0.0f;
                 hasNan = true;
@@ -189,15 +307,28 @@ static void DeliverFrame(A2FContext* context, std::int64_t timeStampCurrentFrame
             int cnt = nanWarnCount.fetch_add(1);
             if (cnt < 5) {
                 fprintf(stderr, "[A2F WARNING] NaN/Inf detected in blendshape weights at t=%.3f, replaced with 0.0\n",
-                        frame.time_code);
+                        timeCode);
             }
         }
     }
 
-    frame.weights = session->frameWeights.data();
+    if (cbV2) {
+        SampleEmotionTimeline(session, timeStampCurrentFrame, session->frameEmotions);
+        A2FBlendshapeFrameV2 frameV2;
+        frameV2.time_code = timeCode;
+        frameV2.weight_count = weightCount;
+        frameV2.weights = session->frameWeights.data();
+        frameV2.emotion_count = session->frameEmotions.size();
+        frameV2.emotions = session->frameEmotions.empty() ? nullptr : session->frameEmotions.data();
+        cbV2(udV2, &frameV2);
+        return;
+    }
 
-    // Invoke user callback
-    session->callback(session->userData, &frame);
+    A2FBlendshapeFrame frame;
+    frame.time_code = timeCode;
+    frame.weight_count = weightCount;
+    frame.weights = session->frameWeights.data();
+    cbV1(udV1, &frame);
 }
 
 static void SdkHostResultsCallback(
@@ -207,7 +338,7 @@ static void SdkHostResultsCallback(
 ) {
     // userdata is now A2FContext*, not A2FSession*
     auto* context = static_cast<A2FContext*>(userdata);
-    if (!context || !context->activeSession || !context->activeSession->callback) {
+    if (!context || !context->activeSession) {
         return;
     }
     if (errorCode) {
@@ -220,8 +351,15 @@ static void SdkHostResultsCallback(
 // GPU solver: the weights are on the device; copy them back on the results stream before handing them out.
 static bool SdkDeviceResultsCallback(void* userdata, const nva2f::IBlendshapeExecutor::DeviceResults& results) {
     auto* context = static_cast<A2FContext*>(userdata);
-    if (!context || !context->activeSession || !context->activeSession->callback) {
+    auto* session = context ? context->activeSession : nullptr;
+    if (!session) {
         return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (!session->callback && !session->callbackV2) {
+            return true;
+        }
     }
     const std::size_t count = results.weights.Size();
     context->deviceWeightsHost.resize(count);
@@ -399,14 +537,12 @@ A2F_API A2FErrorCode a2f_context_create(
             }
             ctx->emotionExecutor = ToUniquePtr(rawEmotionExecutor);
 
-            // 5. Create EmotionBinder (connects executor output to emotionAccumulator)
-            auto* emotionAcc = &ctx->bundle->GetEmotionAccumulator(0);
-            auto* rawEmotionBinder = nva2e::CreateEmotionBinder(*ctx->emotionExecutor, &emotionAcc, 1);
-            if (!rawEmotionBinder) {
-                SetLastError("Failed to create A2E emotion binder");
+            // 5. Register wrapper emotion callback (forwards to emotionAccumulator and captures timeline for v2 callbacks)
+            auto emoCbErr = ctx->emotionExecutor->SetResultsCallback(SdkEmotionResultsCallback, ctx.get());
+            if (emoCbErr) {
+                SetLastError(emoCbErr);
                 return A2F_ERROR_A2E_INIT_FAILED;
             }
-            ctx->emotionBinder = ToUniquePtr(rawEmotionBinder);
         }
 
         ctx->initialized = true;
@@ -538,6 +674,22 @@ A2F_API A2FErrorCode a2f_session_set_callback(
     std::lock_guard<std::mutex> lock(session->mutex);
     session->callback = callback;
     session->userData = user_data;
+    return A2F_OK;
+}
+
+A2F_API A2FErrorCode a2f_session_set_callback_v2(
+    A2FSession* session,
+    A2FFrameCallbackV2 callback,
+    void* user_data
+) {
+    if (!session) {
+        SetLastError("Invalid argument: session is NULL");
+        return A2F_ERROR_INVALID_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->callbackV2 = callback;
+    session->userDataV2 = user_data;
     return A2F_OK;
 }
 
@@ -1025,6 +1177,11 @@ A2F_API A2FErrorCode a2f_session_reset(A2FSession* session) {
         session->totalSamplesPushed = 0;
         session->neutralEmotionAccumulated = false;
         session->frameWeights.clear();
+        session->frameEmotions.clear();
+        {
+            std::lock_guard<std::mutex> lock(session->emotionTimelineMutex);
+            session->emotionTimeline.clear();
+        }
 
         return A2F_OK;
 
