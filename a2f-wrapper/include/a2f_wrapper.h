@@ -82,6 +82,18 @@ typedef struct {
 } A2FBlendshapeFrame;
 
 /**
+ * Single blendshape + A2E emotion frame result (wrapper 1.0.2+, optional export).
+ * emotions order matches A2FEmotionParams::preferred_emotion (10 values, 0..1 normalized).
+ */
+typedef struct {
+    double time_code;              /**< Frame timestamp in seconds */
+    size_t weight_count;           /**< Number of blendshape weights */
+    const float* weights;          /**< Pointer to weight array (valid until next callback) */
+    size_t emotion_count;          /**< Number of A2E emotion weights (10, or 0 if unavailable) */
+    const float* emotions;         /**< Pointer to emotion array at time_code (valid until next callback) */
+} A2FBlendshapeFrameV2;
+
+/**
  * Skin parameters for controlling face animation behavior.
  * These map to SDK's AnimatorSkinParams structure.
  * Field order matches SDK's nva2f::AnimatorSkinParams.
@@ -125,6 +137,11 @@ typedef struct {
  * @return 0 to continue processing, non-zero to abort
  */
 typedef int (*A2FFrameCallback)(void* user_data, const A2FBlendshapeFrame* frame);
+
+/**
+ * Callback function type for receiving blendshape + A2E emotion frames (wrapper 1.0.2+, optional export).
+ */
+typedef int (*A2FFrameCallbackV2)(void* user_data, const A2FBlendshapeFrameV2* frame);
 
 
 /* ============================================================================
@@ -253,6 +270,18 @@ A2F_API A2FErrorCode a2f_session_create(
 A2F_API A2FErrorCode a2f_session_set_callback(
     A2FSession* session,
     A2FFrameCallback callback,
+    void* user_data
+);
+
+/**
+ * Set the v2 callback function for receiving blendshape + A2E emotion frames.
+ * Optional export (wrapper 1.0.2+, ondevice branch); callers should check the export dynamically and fall back to
+ * a2f_session_set_callback when absent. When a non-NULL v2 callback is registered, frames are delivered to v2 instead
+ * of v1; passing NULL clears v2 and restores v1 delivery if a v1 callback is set.
+ */
+A2F_API A2FErrorCode a2f_session_set_callback_v2(
+    A2FSession* session,
+    A2FFrameCallbackV2 callback,
     void* user_data
 );
 
